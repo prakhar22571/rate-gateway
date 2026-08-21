@@ -1,0 +1,9 @@
+routes:
+  - path: /a
+    upstream: http://upstream-a:80
+    algorithm: token_bucket
+    limit: {requests: 10, window: 10s}
+  - path: /b
+    upstream: http://upstream-b:80
+    algorithm: sliding_window
+    limit: {requests: 10, window: 10s}

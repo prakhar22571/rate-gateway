@@ -1,0 +1,164 @@
+package proxy
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"rate-gateway/internal/config"
+	"rate-gateway/internal/limiter"
+)
+
+func newTestProxy(t *testing.T, upstreamURL string, limit config.Limit, failureThreshold uint32, cooldown time.Duration) *Proxy {
+	t.Helper()
+
+	yamlContent := fmt.Sprintf(`
+routes:
+  - path: /
+    upstream: %s
+    algorithm: token_bucket
+    limit: {requests: %d, window: %s}
+`, upstreamURL, limit.Requests, limit.Window)
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(yamlContent), 0o644); err != nil {
+		t.Fatalf("writing config: %v", err)
+	}
+
+	w, err := config.Watch(path)
+	if err != nil {
+		t.Fatalf("config.Watch() error = %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+
+	return New(w, limiter.NewTokenBucket(), failureThreshold, cooldown)
+}
+
+func generousLimit() config.Limit {
+	return config.Limit{Requests: 1000, Window: time.Minute}
+}
+
+func TestProxy_ForwardsAllowedRequest(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("hello"))
+	}))
+	defer upstream.Close()
+
+	p := newTestProxy(t, upstream.URL, generousLimit(), 3, time.Minute)
+
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if rec.Body.String() != "hello" {
+		t.Fatalf("body = %q, want %q", rec.Body.String(), "hello")
+	}
+}
+
+func TestProxy_DeniedByLimiterReturns429WithRetryAfter(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	limit := config.Limit{Requests: 1, Window: 2 * time.Second}
+	p := newTestProxy(t, upstream.URL, limit, 3, time.Minute)
+
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first request status = %d, want %d", rec.Code, http.StatusOK)
+	}
+
+	rec = httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("second request status = %d, want %d", rec.Code, http.StatusTooManyRequests)
+	}
+	if got := rec.Header().Get("Retry-After"); got != "2" {
+		t.Errorf("Retry-After = %q, want %q", got, "2")
+	}
+}
+
+func TestProxy_BreakerTripsOnConsecutiveFailures(t *testing.T) {
+	var hits int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&hits, 1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer upstream.Close()
+
+	const failureThreshold = 3
+	p := newTestProxy(t, upstream.URL, generousLimit(), failureThreshold, time.Minute)
+
+	for i := 0; i < failureThreshold; i++ {
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("request %d status = %d, want %d", i, rec.Code, http.StatusInternalServerError)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status after tripping = %d, want %d", rec.Code, http.StatusServiceUnavailable)
+	}
+	if got := atomic.LoadInt64(&hits); got != failureThreshold {
+		t.Fatalf("upstream hits = %d, want %d (breaker should skip the call once open)", got, failureThreshold)
+	}
+}
+
+func TestProxy_BreakerHalfOpensAndClosesAfterCooldown(t *testing.T) {
+	var failing atomic.Bool
+	failing.Store(true)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failing.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	const failureThreshold = 2
+	cooldown := 150 * time.Millisecond
+	p := newTestProxy(t, upstream.URL, generousLimit(), failureThreshold, cooldown)
+
+	for i := 0; i < failureThreshold; i++ {
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("request %d status = %d, want %d", i, rec.Code, http.StatusInternalServerError)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status after tripping = %d, want %d", rec.Code, http.StatusServiceUnavailable)
+	}
+
+	failing.Store(false)
+	time.Sleep(cooldown + 50*time.Millisecond)
+
+	rec = httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("half-open trial status = %d, want %d", rec.Code, http.StatusOK)
+	}
+
+	rec = httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status after breaker closed = %d, want %d", rec.Code, http.StatusOK)
+	}
+}

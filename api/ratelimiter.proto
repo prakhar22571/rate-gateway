@@ -1,0 +1,21 @@
+syntax = "proto3";
+
+package ratelimiter;
+
+import "google/protobuf/duration.proto";
+
+option go_package = "rate-gateway/api";
+
+service RateLimiter {
+  rpc Check(CheckRequest) returns (CheckResponse);
+}
+
+message CheckRequest {
+  string key = 1;
+  string route = 2;
+}
+
+message CheckResponse {
+  bool allowed = 1;
+  google.protobuf.Duration retry_after = 2;
+}

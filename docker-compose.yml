@@ -1,0 +1,32 @@
+services:
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  upstream-a:
+    image: nginx:alpine
+    volumes:
+      - ./deploy/upstream-a/index.html:/usr/share/nginx/html/index.html:ro
+      - ./deploy/upstream-a/default.conf:/etc/nginx/conf.d/default.conf:ro
+
+  upstream-b:
+    image: nginx:alpine
+    volumes:
+      - ./deploy/upstream-b/index.html:/usr/share/nginx/html/index.html:ro
+      - ./deploy/upstream-b/default.conf:/etc/nginx/conf.d/default.conf:ro
+
+  gateway:
+    build: .
+    depends_on:
+      - redis
+      - upstream-a
+      - upstream-b
+    command:
+      - -config=/etc/rate-gateway/config.yaml
+      - -redis-addr=redis:6379
+    volumes:
+      - ./deploy/config.yaml:/etc/rate-gateway/config.yaml:ro
+    ports:
+      - "8080:8080"
+      - "9090:9090"
