@@ -8,14 +8,14 @@ same limiting decision over HTTP and gRPC so other services can ask
 
 Config (which routes exist, which upstream they forward to, which limiting
 algorithm and limit apply) lives in a YAML file that's hot-reloaded on
-change — no restart needed to roll out a new limit.
+change – no restart needed to roll out a new limit.
 
 ## What it does
 
 - **Reverse proxies** HTTP requests to a configured upstream per route,
   via `httputil.ReverseProxy`.
 - **Rate limits** each request against a Redis-backed limiter, selectable
-  per route between two algorithms (token bucket or sliding window log —
+  per route between two algorithms (token bucket or sliding window log –
   see [below](#token-bucket-vs-sliding-window)), with optional per-API-key
   limit overrides.
 - **Circuit-breaks** each upstream independently (`sony/gobreaker`): after
@@ -90,7 +90,7 @@ Package layout:
 
 ## Running it locally
 
-The whole stack — gateway, Redis, and two dummy upstream services — comes
+The whole stack – gateway, Redis, and two dummy upstream services – comes
 up with one command:
 
 ```sh
@@ -128,7 +128,7 @@ you want to poke at limiter state directly.
 
 To run the gateway without Docker: `go run ./cmd/gateway -config deploy/config.yaml`
 (needs a Redis instance reachable at `-redis-addr`, default
-`localhost:6379`). Tests: `go test -race ./...` — the `config`, `limiter`,
+`localhost:6379`). Tests: `go test -race ./...` – the `config`, `limiter`,
 `proxy`, and `grpcserver` packages spin up real Redis containers via
 `testcontainers-go`, so this needs Docker available locally too.
 
@@ -136,7 +136,7 @@ To run the gateway without Docker: `go run ./cmd/gateway -config deploy/config.y
 
 `loadtest/ratelimit.js` drives increasing traffic at `/a` (token bucket,
 10 requests / 10s = 1 req/s sustained) using k6's `ramping-arrival-rate`
-executor — 1, 3, 5, then 8 requests/second, 15 seconds per stage — well
+executor – 1, 3, 5, then 8 requests/second, 15 seconds per stage – well
 past the configured limit, and asserts via a k6 threshold that the
 *allowed*-request throughput over the whole run stays within 30% of the
 configured 1 req/s, regardless of how much load was offered. That's the
@@ -161,7 +161,7 @@ From a real run against the compose stack on this machine:
 | Metric | Value |
 |---|---|
 | Configured limit | 10 req / 10s (1.00 req/s sustained) |
-| Observed allow rate | 1.135 req/s (threshold: within ±30%, i.e. 0.70–1.30 req/s — **passed**) |
+| Observed allow rate | 1.135 req/s (threshold: within ±30%, i.e. 0.70–1.30 req/s – **passed**) |
 | Total requests sent | 202 (68 allowed, 134 denied) |
 | First denial | 26.77s into the run |
 | `http_req_duration` p50 | 0.90 ms |
@@ -171,7 +171,7 @@ From a real run against the compose stack on this machine:
 The first denial lands partway into the second stage (ramp crosses 1 req/s
 at t=15s, but the bucket had ~10 requests of unspent burst capacity sitting
 idle from the slow first stage, so it took another ~12s of the faster
-stage to drain before denials started). Latency stays sub-3ms throughout —
+stage to drain before denials started). Latency stays sub-3ms throughout –
 the whole path is local containers, so this measures gateway + limiter
 overhead, not network latency.
 
@@ -186,8 +186,8 @@ so concurrent gateway instances can't race on the same key.
 key and refills continuously based on elapsed time. It's O(1) per key
 regardless of traffic volume, which is why it's the default. The
 tradeoff: because tokens accumulate during idle periods, a client that's
-been quiet can spend its full bucket instantly, and then — if it keeps
-sending — spend a second nearly-full bucket's worth again once enough
+been quiet can spend its full bucket instantly, and then – if it keeps
+sending – spend a second nearly-full bucket's worth again once enough
 time has passed for a partial refill, all within one window's duration.
 The load test above shows this in miniature: capacity 10 sitting mostly
 unspent through the slow first stage let the second stage burn through
@@ -195,12 +195,12 @@ that reserve before hitting the wall.
 
 **Sliding window log** stores the timestamp of every request in a Redis
 sorted set and counts how many fall within the trailing window on every
-check. That makes it exact — no window can ever contain more than the
-configured limit, full stop — at the cost of O(requests-per-window)
+check. That makes it exact – no window can ever contain more than the
+configured limit, full stop – at the cost of O(requests-per-window)
 storage per key instead of O(1).
 
 In practice: token bucket is the right default for most routes (cheap,
 and a bounded double-burst is rarely a real problem). Sliding window log
 is worth the extra memory for routes where a hard, provable cap matters
-more than efficiency — for example a route in front of a metered
+more than efficiency – for example a route in front of a metered
 third-party API where going over the limit has a real cost.
