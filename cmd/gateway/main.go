@@ -68,10 +68,28 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", telemetry.MetricsHandler())
-	mux.Handle("/", proxy.New(watcher, lim, redisClient, 5, 30*time.Second))
+	mux.Handle("/", withCORS(proxy.New(watcher, lim, redisClient, 5, 30*time.Second)))
 
 	log.Printf("HTTP proxy listening on %s", *httpAddr)
 	if err := http.ListenAndServe(*httpAddr, mux); err != nil {
 		log.Fatalf("HTTP server: %v", err)
 	}
+}
+
+// The gateway is meant to be called from a browser-based client (the
+// LLM proxy demo frontend runs on its own origin), and the custom
+// X-API-Key header forces a CORS preflight, so this needs to be
+// handled at the edge rather than relying on browser defaults.
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-API-Key")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Budget-Remaining, Retry-After")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
