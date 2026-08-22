@@ -133,7 +133,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		remaining, err := bud.Remaining(ctx, key)
+		remaining, err := bud.Remaining(ctx, "budget:"+key)
 		if err != nil {
 			outcome, reqErr = "error", err
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -194,7 +194,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err := json.Unmarshal(rec.body.Bytes(), &upstreamResp); err != nil {
 			outcome, reqErr = "error", fmt.Errorf("parsing tokens_used from upstream response: %w", err)
 		} else {
-			remaining, err := bud.Spend(ctx, key, upstreamResp.TokensUsed)
+			remaining, err := bud.Spend(ctx, "budget:"+key, upstreamResp.TokensUsed)
 			if err != nil && !errors.Is(err, budget.ErrExceeded) {
 				outcome, reqErr = "error", err
 			}
