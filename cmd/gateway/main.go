@@ -46,7 +46,9 @@ func main() {
 		}
 	}()
 
-	lim, err := limiter.New(context.Background(), redis.NewClient(&redis.Options{Addr: *redisAddr}), config.AlgorithmTokenBucket)
+	redisClient := redis.NewClient(&redis.Options{Addr: *redisAddr})
+
+	lim, err := limiter.New(context.Background(), redisClient, config.AlgorithmTokenBucket)
 	if err != nil {
 		log.Fatalf("initializing limiter: %v", err)
 	}
@@ -66,7 +68,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", telemetry.MetricsHandler())
-	mux.Handle("/", proxy.New(watcher, lim, 5, 30*time.Second))
+	mux.Handle("/", proxy.New(watcher, lim, redisClient, 5, 30*time.Second))
 
 	log.Printf("HTTP proxy listening on %s", *httpAddr)
 	if err := http.ListenAndServe(*httpAddr, mux); err != nil {

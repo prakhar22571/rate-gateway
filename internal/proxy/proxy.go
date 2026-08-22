@@ -1,6 +1,9 @@
 package proxy
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -12,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog/log"
 	"github.com/sony/gobreaker"
 	"go.opentelemetry.io/otel"
@@ -19,6 +23,7 @@ import (
 	otelcodes "go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
+	"rate-gateway/internal/budget"
 	"rate-gateway/internal/config"
 	"rate-gateway/internal/limiter"
 	"rate-gateway/internal/telemetry"
@@ -34,20 +39,24 @@ type upstream struct {
 type Proxy struct {
 	routes           *config.Watcher
 	limiter          limiter.Limiter
+	redisClient      *redis.Client
 	failureThreshold uint32
 	cooldown         time.Duration
 
 	mu        sync.Mutex
 	upstreams map[string]*upstream
+	budgets   map[string]*budget.Budget
 }
 
-func New(routes *config.Watcher, lim limiter.Limiter, failureThreshold uint32, cooldown time.Duration) *Proxy {
+func New(routes *config.Watcher, lim limiter.Limiter, redisClient *redis.Client, failureThreshold uint32, cooldown time.Duration) *Proxy {
 	return &Proxy{
 		routes:           routes,
 		limiter:          lim,
+		redisClient:      redisClient,
 		failureThreshold: failureThreshold,
 		cooldown:         cooldown,
 		upstreams:        make(map[string]*upstream),
+		budgets:          make(map[string]*budget.Budget),
 	}
 }
 
@@ -115,6 +124,33 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	telemetry.RequestsAllowedTotal.WithLabelValues(routePath, clientKey).Inc()
 
+	var bud *budget.Budget
+	if route.TokenBudget != nil {
+		bud, err = p.budgetFor(ctx, route)
+		if err != nil {
+			outcome, reqErr = "error", err
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		remaining, err := bud.Remaining(ctx, key)
+		if err != nil {
+			outcome, reqErr = "error", err
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if remaining <= 0 {
+			outcome = "denied"
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(budgetExhaustedResponse{
+				Error:      "budget exhausted",
+				RetryAfter: route.TokenBudget.Window.String(),
+			})
+			return
+		}
+	}
+
 	u, err := p.upstreamFor(route.Upstream)
 	if err != nil {
 		outcome, reqErr = "error", err
@@ -125,6 +161,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	upstreamCtx, upstreamSpan := tracer.Start(ctx, "upstream.call", trace.WithAttributes(attribute.String("upstream", route.Upstream)))
 	upstreamStart := time.Now()
 	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+	if bud != nil {
+		rec.body = &bytes.Buffer{}
+	}
 	_, err = u.breaker.Execute(func() (interface{}, error) {
 		u.proxy.ServeHTTP(rec, r.WithContext(upstreamCtx))
 		if rec.status >= 500 {
@@ -147,6 +186,25 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	outcome = "allowed"
+
+	if bud != nil {
+		var upstreamResp struct {
+			TokensUsed int `json:"tokens_used"`
+		}
+		if err := json.Unmarshal(rec.body.Bytes(), &upstreamResp); err != nil {
+			outcome, reqErr = "error", fmt.Errorf("parsing tokens_used from upstream response: %w", err)
+		} else {
+			remaining, err := bud.Spend(ctx, key, upstreamResp.TokensUsed)
+			if err != nil && !errors.Is(err, budget.ErrExceeded) {
+				outcome, reqErr = "error", err
+			}
+			w.Header().Set("X-Budget-Remaining", strconv.Itoa(remaining))
+		}
+		// rec buffered the body so X-Budget-Remaining could be set before any
+		// bytes reached the client; flush the deferred status and body now.
+		rec.ResponseWriter.WriteHeader(rec.status)
+		_, _ = rec.ResponseWriter.Write(rec.body.Bytes())
+	}
 }
 
 func (p *Proxy) upstreamFor(target string) (*upstream, error) {
@@ -181,16 +239,51 @@ func (p *Proxy) upstreamFor(target string) (*upstream, error) {
 	return u, nil
 }
 
+func (p *Proxy) budgetFor(ctx context.Context, route *config.Route) (*budget.Budget, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if b, ok := p.budgets[route.Path]; ok {
+		return b, nil
+	}
+
+	b, err := budget.New(ctx, p.redisClient, route.TokenBudget.Tokens, route.TokenBudget.Window)
+	if err != nil {
+		return nil, fmt.Errorf("initializing token budget for %q: %w", route.Path, err)
+	}
+	p.budgets[route.Path] = b
+	return b, nil
+}
+
+type budgetExhaustedResponse struct {
+	Error      string `json:"error"`
+	RetryAfter string `json:"retry_after"`
+}
+
 // WriteHeader is the only signal ReverseProxy gives us of the upstream's
 // status (it's always called, even on a dial failure via the default
 // ErrorHandler's 502), so recording it here is how the breaker's closure
 // tells success from failure.
+// body is only set for routes with a token budget: buffering the response
+// there lets ServeHTTP parse tokens_used and set X-Budget-Remaining before
+// anything is written to the real ResponseWriter, since headers can't
+// follow a body that's already been flushed to the client.
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
+	body   *bytes.Buffer
 }
 
 func (r *statusRecorder) WriteHeader(status int) {
 	r.status = status
-	r.ResponseWriter.WriteHeader(status)
+	if r.body == nil {
+		r.ResponseWriter.WriteHeader(status)
+	}
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	if r.body != nil {
+		return r.body.Write(b)
+	}
+	return r.ResponseWriter.Write(b)
 }

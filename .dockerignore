@@ -2,3 +2,5 @@
 *.md
 deploy
 docker-compose.yml
+frontend/node_modules
+frontend/dist

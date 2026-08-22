@@ -24,12 +24,18 @@ type Limit struct {
 	Window   time.Duration `yaml:"window"`
 }
 
+type TokenBudget struct {
+	Tokens int           `yaml:"tokens"`
+	Window time.Duration `yaml:"window"`
+}
+
 type Route struct {
 	Path         string           `yaml:"path"`
 	Upstream     string           `yaml:"upstream"`
 	Algorithm    Algorithm        `yaml:"algorithm"`
 	Limit        Limit            `yaml:"limit"`
 	APIKeyLimits map[string]Limit `yaml:"api_key_limits"`
+	TokenBudget  *TokenBudget     `yaml:"token_budget"`
 }
 
 type Config struct {
@@ -71,6 +77,14 @@ func (c *Config) validate() error {
 		for apiKey, l := range r.APIKeyLimits {
 			if err := l.validate(); err != nil {
 				return fmt.Errorf("route %q: api key %q: %w", r.Path, apiKey, err)
+			}
+		}
+		if r.TokenBudget != nil {
+			if r.TokenBudget.Tokens <= 0 {
+				return fmt.Errorf("route %q: token_budget tokens must be positive, got %d", r.Path, r.TokenBudget.Tokens)
+			}
+			if r.TokenBudget.Window <= 0 {
+				return fmt.Errorf("route %q: token_budget window must be positive, got %s", r.Path, r.TokenBudget.Window)
 			}
 		}
 	}

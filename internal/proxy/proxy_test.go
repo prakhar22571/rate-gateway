@@ -36,7 +36,7 @@ routes:
 	}
 	t.Cleanup(func() { _ = w.Close() })
 
-	return New(w, limiter.NewTokenBucket(), failureThreshold, cooldown)
+	return New(w, limiter.NewTokenBucket(), nil, failureThreshold, cooldown)
 }
 
 func generousLimit() config.Limit {

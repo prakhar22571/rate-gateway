@@ -7,3 +7,8 @@ routes:
     upstream: http://upstream-b:80
     algorithm: sliding_window
     limit: {requests: 10, window: 10s}
+  - path: /llm
+    upstream: http://llmmock:8081
+    algorithm: token_bucket
+    limit: {requests: 5, window: 10s}
+    token_budget: {tokens: 200, window: 5m}
