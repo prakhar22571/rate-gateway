@@ -175,7 +175,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	upstreamSpan.End()
 
 	// Any other error means the closure ran and already wrote the upstream's
-	// real response (or ReverseProxy's own 502) to rec; nothing left to do.
+	// real response (or ReverseProxy's own 502) to rec; nothing left to do,
+	// unless rec buffered it (budget routes) – then flush it so the client
+	// gets the real 5xx instead of a dropped connection.
 	if errors.Is(err, gobreaker.ErrOpenState) || errors.Is(err, gobreaker.ErrTooManyRequests) {
 		outcome, reqErr = "error", err
 		http.Error(w, "circuit breaker open", http.StatusServiceUnavailable)
@@ -183,6 +185,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		outcome, reqErr = "error", err
+		if rec.body != nil {
+			rec.ResponseWriter.WriteHeader(rec.status)
+			_, _ = rec.ResponseWriter.Write(rec.body.Bytes())
+		}
 		return
 	}
 	outcome = "allowed"

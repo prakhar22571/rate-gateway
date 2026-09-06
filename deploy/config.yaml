@@ -11,4 +11,4 @@ routes:
     upstream: http://llmmock:8081
     algorithm: token_bucket
     limit: {requests: 5, window: 10s}
-    token_budget: {tokens: 200, window: 5m}
+    token_budget: {tokens: 6000, window: 5m}

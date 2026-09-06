@@ -22,6 +22,8 @@ services:
       dockerfile: cmd/llmmock/Dockerfile
     environment:
       - FAILURE_RATE=0
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - OPENROUTER_MODEL=${OPENROUTER_MODEL:-}
     ports:
       - "8081:8081"
 

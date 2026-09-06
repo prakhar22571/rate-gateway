@@ -43,7 +43,7 @@ Package layout:
 | Path                    | What's there |
 |--------------------------|--------------|
 | `cmd/gateway`            | Entrypoint: wires config, limiter, proxy, and the gRPC server together, starts both servers. |
-| `cmd/llmmock`            | Standalone mock LLM chat-completion API, used by the [LLM proxy demo](#llm-proxy-demo) below. |
+| `cmd/llmmock`            | LLM chat-completion backend for the [LLM proxy demo](#llm-proxy-demo): calls OpenRouter when `OPENROUTER_API_KEY` is set, otherwise serves canned mock replies. |
 | `internal/limiter`       | `Limiter` interface plus three implementations: in-memory token bucket, Redis token bucket, Redis sliding window log. |
 | `internal/budget`        | Redis-backed per-key token budget tracker, used by the LLM proxy demo. |
 | `internal/proxy`         | HTTP reverse proxy, per-upstream circuit breaker, request logging/metrics/tracing. |
@@ -58,11 +58,18 @@ Package layout:
 ## Running it locally
 
 The whole stack – gateway, Redis, two dummy upstream services, the
-mock LLM backend, and the chat frontend – comes up with one command:
+LLM backend, and the chat frontend – comes up with one command:
 
 ```sh
+cp .env.example .env      # optional: add an OPENROUTER_API_KEY for real model replies
 docker compose up --build
 ```
+
+Without a `.env` (or with an empty `OPENROUTER_API_KEY`) the `llmmock`
+service serves canned replies, so the stack runs fully offline. Set
+`OPENROUTER_API_KEY` and the `/llm` route proxies real chat completions
+through [OpenRouter](https://openrouter.ai) instead – see the
+[LLM proxy demo](#llm-proxy-demo).
 
 This builds the gateway from the multi-stage `Dockerfile` (static Go
 binary in a `golang:alpine` build stage, run from a `distroless` final
@@ -108,9 +115,32 @@ To run the gateway without Docker: `go run ./cmd/gateway -config deploy/config.y
 
 `frontend/` is a small React chat UI that puts three different ways the
 gateway can push back on a client side by side: request-rate limiting, a
-per-API-key token budget, and the circuit breaker. It talks to a mock
-LLM backend (`cmd/llmmock`) through the gateway's `/llm` route instead
-of a real model, so the whole thing runs offline.
+per-API-key token budget, and the circuit breaker. It talks to the
+`cmd/llmmock` backend through the gateway's `/llm` route.
+
+`llmmock` has two backends, chosen at startup by whether
+`OPENROUTER_API_KEY` is set:
+
+- **unset** – canned replies (`"mock reply to: <your message>"`) with a
+  made-up `tokens_used` and simulated latency. The whole stack runs
+  offline; this is what the tests and CI use.
+- **set** – each message is forwarded to
+  [OpenRouter](https://openrouter.ai)'s `/api/v1/chat/completions` and
+  the real reply comes back, with `tokens_used` taken from OpenRouter's
+  own `usage.total_tokens`. `OPENROUTER_MODEL` picks the default model
+  (`google/gemma-4-31b-it:free` if unset); the frontend's model picker,
+  populated from OpenRouter's zero-cost models via `llmmock`'s
+  `GET /v1/models`, overrides it per request. List the current free
+  models with:
+
+  ```sh
+  curl -s https://openrouter.ai/api/v1/models \
+    | jq -r '.data[].id | select(endswith(":free"))'
+  ```
+
+Either way the response `llmmock` hands the gateway is the same shape
+(`{reply, tokens_used}`), so everything below is identical for mock and
+real backends.
 
 What each throttling path looks like, end to end:
 
@@ -119,7 +149,7 @@ What each throttling path looks like, end to end:
   body straight from `http.Error`; the UI shows *"sending too fast,
   wait a moment"*.
 - **Per-key token budgets** – `/llm` also carries a `token_budget:
-  {tokens: 200, window: 5m}`. `internal/budget` deducts each reply's
+  {tokens: 6000, window: 5m}`. `internal/budget` deducts each reply's
   `tokens_used` from a budget tracked per `X-API-Key` (the demo uses a
   fixed key, `demo-key`); once it's spent, the gateway returns `429`
   with a JSON body carrying `retry_after`, and the UI shows *"budget
@@ -155,10 +185,11 @@ it unset.
    wait a moment"*.
 2. **Budget exhaustion** – keep sending messages, spacing bursts out
    past the rate limit's 10s window. "Budget remaining: N" above the
-   input drops with every reply; each message costs roughly 20-40
-   tokens, so the 200-token budget is usually gone within 7-8
-   messages. The next send after that returns *"budget used up,
-   resets in 5m0s"*.
+   input drops with every reply. Mock replies cost ~20-40 tokens each;
+   real model replies cost a few hundred to low thousands, so the
+   6000-token budget goes in ~4-6 real messages (or ~150 mock ones).
+   The next send after it's spent returns *"budget used up, resets in
+   5m0s"*.
 3. **Circuit breaker** – click "Enable upstream failures", then send
    messages. The first five each fail individually (`llmmock` is
    genuinely returning 500s; the UI shows the generic `"Error: gateway

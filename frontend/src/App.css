@@ -25,6 +25,25 @@
   overflow: hidden;
 }
 
+.model-picker {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.6rem 0.75rem;
+  font-size: 0.85rem;
+  color: #555;
+  border-bottom: 1px solid #ccc;
+}
+
+.model-picker select {
+  flex: 1;
+  padding: 0.3rem;
+  border: 1px solid #ccc;
+  border-radius: 4px;
+  font-size: 0.85rem;
+  background: #fff;
+}
+
 .message-list {
   flex: 1;
   overflow-y: auto;
@@ -52,6 +71,11 @@
   align-self: flex-start;
   background: #e5e5e5;
   color: #1a1a1a;
+}
+
+.message-pending {
+  opacity: 0.6;
+  letter-spacing: 0.15em;
 }
 
 .budget-counter {

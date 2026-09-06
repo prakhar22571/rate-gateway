@@ -1,5 +1,12 @@
-import { useState } from 'react'
-import { sendMessage, RateLimitError, BudgetExceededError, CircuitOpenError } from './api'
+import { useEffect, useState } from 'react'
+import {
+  sendMessage,
+  fetchModels,
+  RateLimitError,
+  BudgetExceededError,
+  CircuitOpenError,
+  type Model,
+} from './api'
 
 interface Message {
   role: 'user' | 'assistant'
@@ -11,6 +18,17 @@ export default function ChatWindow() {
   const [input, setInput] = useState('')
   const [sending, setSending] = useState(false)
   const [budgetRemaining, setBudgetRemaining] = useState<number | null>(null)
+  const [models, setModels] = useState<Model[]>([])
+  const [model, setModel] = useState('')
+
+  useEffect(() => {
+    fetchModels()
+      .then(({ models, default: preferred }) => {
+        setModels(models)
+        setModel(preferred)
+      })
+      .catch(() => setModels([]))
+  }, [])
 
   const handleSend = async () => {
     const text = input.trim()
@@ -21,7 +39,7 @@ export default function ChatWindow() {
     setSending(true)
 
     try {
-      const { reply, budgetRemaining } = await sendMessage(text)
+      const { reply, budgetRemaining } = await sendMessage(text, model)
       setMessages((prev) => [...prev, { role: 'assistant', content: reply }])
       if (budgetRemaining !== null) setBudgetRemaining(budgetRemaining)
     } catch (err) {
@@ -43,12 +61,26 @@ export default function ChatWindow() {
 
   return (
     <div className="chat-window">
+      {models.length > 0 && (
+        <label className="model-picker">
+          Model
+          <select value={model} onChange={(e) => setModel(e.target.value)} disabled={sending}>
+            {models.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name || m.id}
+                {m.context_length ? ` · ${Math.round(m.context_length / 1000)}K ctx` : ''}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       <div className="message-list">
         {messages.map((message, i) => (
           <div key={i} className={`message message-${message.role}`}>
             {message.content}
           </div>
         ))}
+        {sending && <div className="message message-assistant message-pending">…</div>}
       </div>
       {budgetRemaining !== null && (
         <div className="budget-counter">Budget remaining: {budgetRemaining}</div>

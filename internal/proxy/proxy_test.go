@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
+	"github.com/testcontainers/testcontainers-go"
+	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
 
 	"rate-gateway/internal/config"
 	"rate-gateway/internal/limiter"
@@ -114,6 +119,64 @@ func TestProxy_BreakerTripsOnConsecutiveFailures(t *testing.T) {
 	}
 	if got := atomic.LoadInt64(&hits); got != failureThreshold {
 		t.Fatalf("upstream hits = %d, want %d (breaker should skip the call once open)", got, failureThreshold)
+	}
+}
+
+// On a token-budget route the proxy buffers the upstream response to inject
+// X-Budget-Remaining, so an upstream 5xx must still be flushed back to the
+// client rather than leaving the connection hanging.
+func TestProxy_BudgetRouteForwardsUpstreamError(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("model backend error"))
+	}))
+	defer upstream.Close()
+
+	ctx := context.Background()
+	tcContainer, err := tcredis.Run(ctx, "redis:7-alpine")
+	if err != nil {
+		t.Fatalf("starting redis container: %v", err)
+	}
+	t.Cleanup(func() { _ = testcontainers.TerminateContainer(tcContainer) })
+	uri, err := tcContainer.ConnectionString(ctx)
+	if err != nil {
+		t.Fatalf("redis connection string: %v", err)
+	}
+	opts, err := redis.ParseURL(uri)
+	if err != nil {
+		t.Fatalf("parsing redis url: %v", err)
+	}
+	redisClient := redis.NewClient(opts)
+	t.Cleanup(func() { _ = redisClient.Close() })
+
+	yamlContent := fmt.Sprintf(`
+routes:
+  - path: /
+    upstream: %s
+    algorithm: token_bucket
+    limit: {requests: 1000, window: 1m}
+    token_budget: {tokens: 1000, window: 5m}
+`, upstream.URL)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(yamlContent), 0o644); err != nil {
+		t.Fatalf("writing config: %v", err)
+	}
+	w, err := config.Watch(path)
+	if err != nil {
+		t.Fatalf("config.Watch() error = %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+
+	p := New(w, limiter.NewTokenBucket(), redisClient, 3, time.Minute)
+
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", nil))
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadGateway)
+	}
+	if rec.Body.String() != "model backend error" {
+		t.Fatalf("body = %q, want %q", rec.Body.String(), "model backend error")
 	}
 }
 
