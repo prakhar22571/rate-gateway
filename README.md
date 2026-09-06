@@ -36,43 +36,7 @@ change – no restart needed to roll out a new limit.
 
 ## Architecture
 
-```
-                 HTTP :8080                gRPC :9090
-                     |                          |
-                     v                          v
-   +---------------------------------------------------------+
-   |                         gateway                          |
-   |                                                           |
-   |   proxy.go                            grpcserver.go       |
-   |   (reverse proxy,                     (RateLimiter.Check) |
-   |    breaker per upstream)                     |            |
-   |         \                                    /            |
-   |          \                                  /              |
-   |           v                                v                |
-   |              limiter.Limiter (shared)                        |
-   |          token bucket  <-- config.Algorithm -->  sliding window|
-   |                         |                                     |
-   |                Lua script, atomic EVALSHA                     |
-   +----------------|-----------------|-------------|--------------+
-                     |                 |             |
-                     v                 v             v
-                +--------+       +-----------+  +-----------+
-                | Redis  |       | upstream-a|  | upstream-b|
-                | (limit |       |  (nginx)  |  |  (nginx)  |
-                |  state)|       +-----------+  +-----------+
-                +--------+
-
-   config.yaml --fsnotify--> config.Watcher --> live routes & limits,
-                                                 no restart required
-
-   /metrics  --> Prometheus: allow/deny counters, upstream latency
-                 histogram, circuit breaker state gauge
-   stdout    --> OpenTelemetry spans: gateway.request
-                                        +-- limiter.check
-                                        +-- upstream.call
-   stderr    --> zerolog: one JSON line per request
-                 (route, client key, outcome, latency)
-```
+![rate-gateway system architecture diagram](./architecture.png)
 
 Package layout:
 
