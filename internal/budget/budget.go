@@ -18,6 +18,12 @@ var ErrExceeded = errors.New("token budget exceeded")
 // the value. A missing key means a fresh window; KEEPTTL on every other
 // spend preserves the window's remaining lifetime so traffic within a
 // window can't keep pushing the rollover back.
+//
+// A spend larger than the balance still drains it to zero and reports
+// exceeded (the caller has already incurred the cost by the time it spends);
+// the next request is then rejected by the remaining<=0 pre-check. Clamping
+// instead of rejecting the deduction is what stops an over-budget key from
+// getting unlimited service just because each request outsizes the dregs.
 const spendScript = `
 local remaining = redis.call("GET", KEYS[1])
 local capacity = tonumber(ARGV[1])
@@ -32,8 +38,9 @@ else
 	remaining = tonumber(remaining)
 end
 
-if spend > remaining then
-	return {0, remaining}
+local exceeded = spend > remaining
+if exceeded then
+	spend = remaining
 end
 
 remaining = remaining - spend
@@ -44,6 +51,9 @@ else
 	redis.call("SET", KEYS[1], remaining, "KEEPTTL")
 end
 
+if exceeded then
+	return {0, remaining}
+end
 return {1, remaining}
 `
 

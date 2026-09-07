@@ -128,10 +128,13 @@ per-API-key token budget, and the circuit breaker. It talks to the
   [OpenRouter](https://openrouter.ai)'s `/api/v1/chat/completions` and
   the real reply comes back, with `tokens_used` taken from OpenRouter's
   own `usage.total_tokens`. `OPENROUTER_MODEL` picks the default model
-  (`google/gemma-4-31b-it:free` if unset); the frontend's model picker,
+  (`minimax/minimax-m3:free` if unset); the frontend's model picker,
   populated from OpenRouter's zero-cost models via `llmmock`'s
-  `GET /v1/models`, overrides it per request. List the current free
-  models with:
+  `GET /v1/models`, overrides it per request. Free models are subject to
+  OpenRouter's shared per-provider rate limits – a `502` whose body reads
+  `... is temporarily rate-limited upstream` means the picked model is
+  saturated, not that anything is broken; switch models or retry. List
+  the current free models with:
 
   ```sh
   curl -s https://openrouter.ai/api/v1/models \
@@ -151,9 +154,10 @@ What each throttling path looks like, end to end:
 - **Per-key token budgets** – `/llm` also carries a `token_budget:
   {tokens: 6000, window: 5m}`. `internal/budget` deducts each reply's
   `tokens_used` from a budget tracked per `X-API-Key` (the demo uses a
-  fixed key, `demo-key`); once it's spent, the gateway returns `429`
-  with a JSON body carrying `retry_after`, and the UI shows *"budget
-  used up, resets in Xm0s"*. The remaining balance shows live above
+  fixed key, `demo-key`). The reply that runs the balance negative is
+  still served – its tokens are already spent – but drains the budget to
+  zero, so the *next* request gets a `429` with a JSON body carrying
+  `retry_after`, and the UI shows *"budget used up, resets in Xm0s"*. The remaining balance shows live above
   the input, via the `X-Budget-Remaining` response header, after every
   message that doesn't hit a limit.
 - **Circuit breaking** – `llmmock` exposes `POST

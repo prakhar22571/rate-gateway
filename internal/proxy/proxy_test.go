@@ -122,23 +122,16 @@ func TestProxy_BreakerTripsOnConsecutiveFailures(t *testing.T) {
 	}
 }
 
-// On a token-budget route the proxy buffers the upstream response to inject
-// X-Budget-Remaining, so an upstream 5xx must still be flushed back to the
-// client rather than leaving the connection hanging.
-func TestProxy_BudgetRouteForwardsUpstreamError(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadGateway)
-		_, _ = w.Write([]byte("model backend error"))
-	}))
-	defer upstream.Close()
-
+func newTestBudgetProxy(t *testing.T, upstreamURL string, budgetTokens int) *Proxy {
+	t.Helper()
 	ctx := context.Background()
-	tcContainer, err := tcredis.Run(ctx, "redis:7-alpine")
+
+	container, err := tcredis.Run(ctx, "redis:7-alpine")
 	if err != nil {
 		t.Fatalf("starting redis container: %v", err)
 	}
-	t.Cleanup(func() { _ = testcontainers.TerminateContainer(tcContainer) })
-	uri, err := tcContainer.ConnectionString(ctx)
+	t.Cleanup(func() { _ = testcontainers.TerminateContainer(container) })
+	uri, err := container.ConnectionString(ctx)
 	if err != nil {
 		t.Fatalf("redis connection string: %v", err)
 	}
@@ -155,8 +148,8 @@ routes:
     upstream: %s
     algorithm: token_bucket
     limit: {requests: 1000, window: 1m}
-    token_budget: {tokens: 1000, window: 5m}
-`, upstream.URL)
+    token_budget: {tokens: %d, window: 5m}
+`, upstreamURL, budgetTokens)
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, []byte(yamlContent), 0o644); err != nil {
 		t.Fatalf("writing config: %v", err)
@@ -167,7 +160,20 @@ routes:
 	}
 	t.Cleanup(func() { _ = w.Close() })
 
-	p := New(w, limiter.NewTokenBucket(), redisClient, 3, time.Minute)
+	return New(w, limiter.NewTokenBucket(), redisClient, 3, time.Minute)
+}
+
+// On a token-budget route the proxy buffers the upstream response to inject
+// X-Budget-Remaining, so an upstream 5xx must still be flushed back to the
+// client rather than leaving the connection hanging.
+func TestProxy_BudgetRouteForwardsUpstreamError(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("model backend error"))
+	}))
+	defer upstream.Close()
+
+	p := newTestBudgetProxy(t, upstream.URL, 1000)
 
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", nil))
@@ -177,6 +183,39 @@ routes:
 	}
 	if rec.Body.String() != "model backend error" {
 		t.Fatalf("body = %q, want %q", rec.Body.String(), "model backend error")
+	}
+}
+
+// A reply that costs more than the balance left must still be served (the
+// tokens are already spent) but must drain the budget to zero, so the next
+// request is denied rather than served for free indefinitely.
+func TestProxy_BudgetExhaustionDeniesNextRequest(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"tokens_used": 60}`))
+	}))
+	defer upstream.Close()
+
+	p := newTestBudgetProxy(t, upstream.URL, 100)
+
+	for i, want := range []string{"40", "0"} {
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("request %d status = %d, want 200", i, rec.Code)
+		}
+		if got := rec.Header().Get("X-Budget-Remaining"); got != want {
+			t.Fatalf("request %d X-Budget-Remaining = %q, want %q", i, got, want)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", nil))
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("request after exhaustion status = %d, want %d", rec.Code, http.StatusTooManyRequests)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("denial Content-Type = %q, want application/json", ct)
 	}
 }
 

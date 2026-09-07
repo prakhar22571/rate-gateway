@@ -85,16 +85,16 @@ func TestBudget_SpendExceedingBudget(t *testing.T) {
 	if !errors.Is(err, ErrExceeded) {
 		t.Fatalf("Spend() error = %v, want ErrExceeded", err)
 	}
-	if remaining != 20 {
-		t.Fatalf("Spend() remaining = %d, want 20 (unchanged)", remaining)
+	if remaining != 0 {
+		t.Fatalf("Spend() remaining = %d, want 0 (over-spend drains the balance)", remaining)
 	}
 
 	got, err := b.Remaining(ctx, "key")
 	if err != nil {
 		t.Fatalf("Remaining() error = %v", err)
 	}
-	if got != 20 {
-		t.Fatalf("Remaining() = %d after rejected spend, want unchanged 20", got)
+	if got != 0 {
+		t.Fatalf("Remaining() = %d after over-spend, want 0", got)
 	}
 }
 

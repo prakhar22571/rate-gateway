@@ -34,7 +34,9 @@ type failureRateRequest struct {
 
 const addr = ":8081"
 
-const defaultFreeModel = "google/gemma-4-31b-it:free"
+// Google's Gemma free pool on OpenRouter is frequently rate-limited; MiniMax
+// M3's free tier has been consistently available. Override with OPENROUTER_MODEL.
+const defaultFreeModel = "minimax/minimax-m3:free"
 
 var (
 	failureRate   atomic.Int32
@@ -132,9 +134,10 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		// 5xx so the gateway's circuit breaker treats a broken model backend
-		// the same as any other failing upstream.
+		// the same as any other failing upstream; the message (which model,
+		// why) is forwarded so it reaches the client instead of a bare 502.
 		log.Printf("openrouter chat: %v", err)
-		http.Error(w, "model backend error", http.StatusBadGateway)
+		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 
@@ -173,7 +176,7 @@ func openRouterReply(ctx context.Context, modelID, message string) (chatResponse
 		return chatResponse{}, fmt.Errorf("reading response: %w", err)
 	}
 	if res.StatusCode != http.StatusOK {
-		return chatResponse{}, fmt.Errorf("status %d: %s", res.StatusCode, body)
+		return chatResponse{}, fmt.Errorf("%s", openRouterErrorMessage(res.StatusCode, modelID, body))
 	}
 
 	var parsed struct {
@@ -194,6 +197,29 @@ func openRouterReply(ctx context.Context, modelID, message string) (chatResponse
 	}
 
 	return chatResponse{Reply: parsed.Choices[0].Message.Content, TokensUsed: parsed.Usage.TotalTokens}, nil
+}
+
+// openRouterErrorMessage digs the human-readable reason out of OpenRouter's
+// error envelope; metadata.raw carries the underlying provider's message
+// (e.g. "<model> is temporarily rate-limited upstream"), which is the useful part.
+func openRouterErrorMessage(status int, modelID string, body []byte) string {
+	var e struct {
+		Error struct {
+			Message  string `json:"message"`
+			Metadata struct {
+				Raw string `json:"raw"`
+			} `json:"metadata"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(body, &e)
+	switch {
+	case e.Error.Metadata.Raw != "":
+		return e.Error.Metadata.Raw
+	case e.Error.Message != "":
+		return e.Error.Message
+	default:
+		return fmt.Sprintf("OpenRouter returned HTTP %d for %s", status, modelID)
+	}
 }
 
 type modelInfo struct {

@@ -52,7 +52,8 @@ export async function sendMessage(message: string, model: string): Promise<ChatR
   }
 
   if (!res.ok) {
-    throw new Error(`gateway request failed: ${res.status}`)
+    const detail = (await res.text()).trim()
+    throw new Error(detail || `gateway request failed: ${res.status}`)
   }
 
   const budgetHeader = res.headers.get('X-Budget-Remaining')
