@@ -16,12 +16,17 @@ function App() {
 
   return (
     <div className="app">
-      <h1>rate-gateway chat demo</h1>
-      {DEV_TOOLS_ENABLED && (
-        <button className="dev-tools-toggle" onClick={toggleFailureRate}>
-          {failing ? 'Disable' : 'Enable'} upstream failures
-        </button>
-      )}
+      <header className="app-header">
+        <div className="app-title">
+          <span className="dot" />
+          rate-gateway
+        </div>
+        {DEV_TOOLS_ENABLED && (
+          <button className={`dev-toggle${failing ? ' on' : ''}`} onClick={toggleFailureRate}>
+            {failing ? 'Upstream failing' : 'Simulate failure'}
+          </button>
+        )}
+      </header>
       <ChatWindow />
     </div>
   )
