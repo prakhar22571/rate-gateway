@@ -91,7 +91,7 @@ routes:
     upstream: http://llmmock:8081
     algorithm: token_bucket
     limit: {requests: 5, window: 10s}
-    token_budget: {tokens: 200, window: 5m}
+    token_budget: {tokens: 6000, window: 5m}
 ```
 
 Once it's up:
@@ -128,7 +128,7 @@ per-API-key token budget, and the circuit breaker. It talks to the
   [OpenRouter](https://openrouter.ai)'s `/api/v1/chat/completions` and
   the real reply comes back, with `tokens_used` taken from OpenRouter's
   own `usage.total_tokens`. `OPENROUTER_MODEL` picks the default model
-  (`minimax/minimax-m3:free` if unset); the frontend's model picker,
+  (`liquid/lfm-2.5-2.6b:free` if unset); the frontend's model picker,
   populated from OpenRouter's zero-cost models via `llmmock`'s
   `GET /v1/models`, overrides it per request. Free models are subject to
   OpenRouter's shared per-provider rate limits – a `502` whose body reads
@@ -141,9 +141,14 @@ per-API-key token budget, and the circuit breaker. It talks to the
     | jq -r '.data[].id | select(endswith(":free"))'
   ```
 
-Either way the response `llmmock` hands the gateway is the same shape
-(`{reply, tokens_used}`), so everything below is identical for mock and
-real backends.
+Either way the response `llmmock` hands the gateway is the same shape,
+so everything below is identical for mock and real backends. A plain
+`POST /llm` gets a `{reply, tokens_used}` JSON body; a request with
+`Accept: text/event-stream` (what the frontend sends) gets an SSE stream
+of `{"delta": "..."}` events. Since the token cost isn't known until the
+stream ends, the gateway can't put it in a header – it reads `tokens_used`
+off the finished stream, charges the budget, and appends a final
+`{"budget_remaining": N, "budget_limit": N}` event.
 
 What each throttling path looks like, end to end:
 
