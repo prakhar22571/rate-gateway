@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -34,9 +35,10 @@ type failureRateRequest struct {
 
 const addr = ":8081"
 
-// Google's Gemma free pool on OpenRouter is frequently rate-limited; MiniMax
-// M3's free tier has been consistently available. Override with OPENROUTER_MODEL.
-const defaultFreeModel = "minimax/minimax-m3:free"
+// Free models come and go on OpenRouter (deprecated, paywalled, or just
+// rate-limited); this one has held up. Override with OPENROUTER_MODEL, and
+// the frontend's picker overrides per request.
+const defaultFreeModel = "liquid/lfm-2.5-2.6b:free"
 
 var (
 	failureRate   atomic.Int32
@@ -121,15 +123,21 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	chosen := req.Model
+	if chosen == "" {
+		chosen = model
+	}
+
+	if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+		handleStream(w, r, chosen, req.Message)
+		return
+	}
+
 	var resp chatResponse
 	var err error
 	if openRouterKey == "" {
 		resp = mockReply(req.Message)
 	} else {
-		chosen := req.Model
-		if chosen == "" {
-			chosen = model
-		}
 		resp, err = openRouterReply(r.Context(), chosen, req.Message)
 	}
 	if err != nil {
@@ -151,21 +159,164 @@ func mockReply(message string) chatResponse {
 	return chatResponse{Reply: reply, TokensUsed: len(message) + len(reply) + rand.Intn(20)}
 }
 
-func openRouterReply(ctx context.Context, modelID, message string) (chatResponse, error) {
-	reqBody, _ := json.Marshal(map[string]any{
+// The SSE protocol back to the gateway is deliberately thinner than OpenAI's:
+// {"delta": "..."} per chunk, then one {"done": true, "tokens_used": N} (or
+// {"error": "..."}). The gateway needs only tokens_used from it (to charge
+// the budget) and appends its own terminal {"budget_remaining": N} event.
+//
+// Headers go out immediately and a single writer goroutine drains an event
+// channel while emitting `: ping` comments every 10s, so a model that takes
+// half a minute to produce its first token doesn't leave the connection idle
+// long enough for a proxy to drop it. That means streaming responses are
+// always HTTP 200 – an OpenRouter failure comes back as an {"error"} event,
+// not a status code (the failure-rate check that drives the breaker demo runs
+// earlier, before this).
+func handleStream(w http.ResponseWriter, r *http.Request, modelID, message string) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+
+	events := make(chan map[string]any, 16)
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		// Flush headers and open the stream right away.
+		_, _ = io.WriteString(w, ": open\n\n")
+		flusher.Flush()
+
+		ping := time.NewTicker(10 * time.Second)
+		defer ping.Stop()
+		for {
+			select {
+			case e, ok := <-events:
+				if !ok {
+					return
+				}
+				b, _ := json.Marshal(e)
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+				flusher.Flush()
+			case <-ping.C:
+				_, _ = io.WriteString(w, ": ping\n\n")
+				flusher.Flush()
+			}
+		}
+	}()
+
+	produceStream(r.Context(), modelID, message, events)
+	close(events)
+	<-writerDone
+}
+
+func produceStream(ctx context.Context, modelID, message string, events chan<- map[string]any) {
+	if openRouterKey == "" {
+		reply := fmt.Sprintf("mock reply to: %s", message)
+		for _, word := range strings.Fields(reply) {
+			events <- map[string]any{"delta": word + " "}
+			time.Sleep(50 * time.Millisecond)
+		}
+		events <- map[string]any{"done": true, "tokens_used": len(message) + len(reply) + rand.Intn(20)}
+		return
+	}
+
+	res, err := openRouterRequest(ctx, modelID, message, true)
+	if err != nil {
+		log.Printf("openrouter stream: %v", err)
+		events <- map[string]any{"error": err.Error()}
+		return
+	}
+	defer func() { _ = res.Body.Close() }()
+
+	scanner := bufio.NewScanner(res.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
+
+	var tokensUsed int
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if payload == "[DONE]" {
+			break
+		}
+
+		var chunk struct {
+			Choices []struct {
+				Delta struct {
+					Content   string `json:"content"`
+					Reasoning string `json:"reasoning"`
+				} `json:"delta"`
+			} `json:"choices"`
+			Usage *struct {
+				TotalTokens int `json:"total_tokens"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+			continue
+		}
+		if chunk.Usage != nil {
+			tokensUsed = chunk.Usage.TotalTokens
+		}
+		if len(chunk.Choices) == 0 {
+			continue
+		}
+		// Reasoning models stream their scratchpad in `reasoning` with an empty
+		// `content` until the answer proper begins; forward both so the UI can
+		// show a "thinking" section instead of a stalled blank bubble.
+		if d := chunk.Choices[0].Delta; d.Content != "" {
+			events <- map[string]any{"delta": d.Content}
+		} else if d.Reasoning != "" {
+			events <- map[string]any{"reasoning": d.Reasoning}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		log.Printf("openrouter stream relay: %v", err)
+		events <- map[string]any{"error": "stream interrupted: " + err.Error()}
+		return
+	}
+	events <- map[string]any{"done": true, "tokens_used": tokensUsed}
+}
+
+// openRouterRequest sends the chat-completion request and returns the live
+// response once it has a 200; any non-200 is drained and turned into an error
+// carrying the provider's own message. The caller owns Body.Close on success.
+func openRouterRequest(ctx context.Context, modelID, message string, stream bool) (*http.Response, error) {
+	payload := map[string]any{
 		"model":    modelID,
 		"messages": []map[string]string{{"role": "user", "content": message}},
-	})
+	}
+	if stream {
+		payload["stream"] = true
+		payload["stream_options"] = map[string]any{"include_usage": true}
+	}
+	reqBody, _ := json.Marshal(payload)
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		"https://openrouter.ai/api/v1/chat/completions", bytes.NewReader(reqBody))
 	if err != nil {
-		return chatResponse{}, err
+		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+openRouterKey)
 
 	res, err := httpClient.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		return nil, fmt.Errorf("%s", openRouterErrorMessage(res.StatusCode, modelID, body))
+	}
+	return res, nil
+}
+
+func openRouterReply(ctx context.Context, modelID, message string) (chatResponse, error) {
+	res, err := openRouterRequest(ctx, modelID, message, false)
 	if err != nil {
 		return chatResponse{}, err
 	}
@@ -174,9 +325,6 @@ func openRouterReply(ctx context.Context, modelID, message string) (chatResponse
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
 		return chatResponse{}, fmt.Errorf("reading response: %w", err)
-	}
-	if res.StatusCode != http.StatusOK {
-		return chatResponse{}, fmt.Errorf("%s", openRouterErrorMessage(res.StatusCode, modelID, body))
 	}
 
 	var parsed struct {

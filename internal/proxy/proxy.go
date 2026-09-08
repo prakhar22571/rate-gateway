@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -185,7 +186,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		outcome, reqErr = "error", err
-		if rec.body != nil {
+		// A buffered (non-streaming) error response still needs flushing; a
+		// streaming one has already reached the client mid-flight.
+		if rec.body != nil && !rec.streaming {
 			rec.ResponseWriter.WriteHeader(rec.status)
 			_, _ = rec.ResponseWriter.Write(rec.body.Bytes())
 		}
@@ -194,22 +197,30 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	outcome = "allowed"
 
 	if bud != nil {
-		var upstreamResp struct {
-			TokensUsed int `json:"tokens_used"`
+		used, ok := tokensUsed(rec.body.Bytes())
+		if !ok {
+			outcome, reqErr = "error", fmt.Errorf("no tokens_used in upstream response")
 		}
-		if err := json.Unmarshal(rec.body.Bytes(), &upstreamResp); err != nil {
-			outcome, reqErr = "error", fmt.Errorf("parsing tokens_used from upstream response: %w", err)
-		} else {
-			remaining, err := bud.Spend(ctx, "budget:"+key, upstreamResp.TokensUsed)
-			if err != nil && !errors.Is(err, budget.ErrExceeded) {
-				outcome, reqErr = "error", err
+		remaining, spendErr := bud.Spend(ctx, "budget:"+key, used)
+		if spendErr != nil && !errors.Is(spendErr, budget.ErrExceeded) {
+			outcome, reqErr = "error", spendErr
+		}
+
+		if rec.streaming {
+			// The stream already went out; the budget can only follow as a
+			// final event on the same stream.
+			_, _ = fmt.Fprintf(rec.ResponseWriter, "data: {\"budget_remaining\":%d,\"budget_limit\":%d}\n\n",
+				remaining, route.TokenBudget.Tokens)
+			if fl, ok := rec.ResponseWriter.(http.Flusher); ok {
+				fl.Flush()
 			}
+		} else {
+			// rec held the whole body so these headers can precede it.
 			w.Header().Set("X-Budget-Remaining", strconv.Itoa(remaining))
+			w.Header().Set("X-Budget-Limit", strconv.Itoa(route.TokenBudget.Tokens))
+			rec.ResponseWriter.WriteHeader(rec.status)
+			_, _ = rec.ResponseWriter.Write(rec.body.Bytes())
 		}
-		// rec buffered the body so X-Budget-Remaining could be set before any
-		// bytes reached the client; flush the deferred status and body now.
-		rec.ResponseWriter.WriteHeader(rec.status)
-		_, _ = rec.ResponseWriter.Write(rec.body.Bytes())
 	}
 }
 
@@ -270,26 +281,57 @@ type budgetExhaustedResponse struct {
 // status (it's always called, even on a dial failure via the default
 // ErrorHandler's 502), so recording it here is how the breaker's closure
 // tells success from failure.
-// body is only set for routes with a token budget: buffering the response
-// there lets ServeHTTP parse tokens_used and set X-Budget-Remaining before
-// anything is written to the real ResponseWriter, since headers can't
-// follow a body that's already been flushed to the client.
+//
+// body is only set for token-budget routes. A non-streaming upstream response
+// is held there in full so X-Budget-Remaining can be set before any byte
+// reaches the client. A streaming (text/event-stream) response can't be held
+// – it's flushed through chunk by chunk and also teed into body, so ServeHTTP
+// can read tokens_used out of the completed stream afterwards and append its
+// own terminal budget event.
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
-	body   *bytes.Buffer
+	status    int
+	body      *bytes.Buffer
+	streaming bool
 }
 
 func (r *statusRecorder) WriteHeader(status int) {
 	r.status = status
 	if r.body == nil {
 		r.ResponseWriter.WriteHeader(status)
+		return
+	}
+	r.streaming = strings.HasPrefix(r.Header().Get("Content-Type"), "text/event-stream")
+	if r.streaming {
+		r.ResponseWriter.WriteHeader(status)
 	}
 }
 
 func (r *statusRecorder) Write(b []byte) (int, error) {
-	if r.body != nil {
-		return r.body.Write(b)
+	if r.body == nil {
+		return r.ResponseWriter.Write(b)
 	}
-	return r.ResponseWriter.Write(b)
+	r.body.Write(b)
+	if r.streaming {
+		n, err := r.ResponseWriter.Write(b)
+		if fl, ok := r.ResponseWriter.(http.Flusher); ok {
+			fl.Flush()
+		}
+		return n, err
+	}
+	return len(b), nil
+}
+
+var tokensUsedRe = regexp.MustCompile(`"tokens_used"\s*:\s*(\d+)`)
+
+// tokensUsed pulls the count out of either the JSON response body
+// ({"reply":..,"tokens_used":N}) or the stream's terminal SSE event
+// (data: {"done":true,"tokens_used":N}).
+func tokensUsed(body []byte) (int, bool) {
+	m := tokensUsedRe.FindSubmatch(body)
+	if m == nil {
+		return 0, false
+	}
+	n, err := strconv.Atoi(string(m[1]))
+	return n, err == nil
 }

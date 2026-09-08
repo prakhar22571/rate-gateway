@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -216,6 +217,51 @@ func TestProxy_BudgetExhaustionDeniesNextRequest(t *testing.T) {
 	}
 	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
 		t.Fatalf("denial Content-Type = %q, want application/json", ct)
+	}
+}
+
+// A streaming (SSE) upstream response is passed through chunk by chunk, and
+// the gateway appends its own terminal budget event once it has read
+// tokens_used out of the completed stream.
+func TestProxy_StreamingBudgetRoute(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl := w.(http.Flusher)
+		for _, chunk := range []string{
+			`data: {"delta":"Hello"}`,
+			`data: {"delta":" world"}`,
+			`data: {"done":true,"tokens_used":40}`,
+		} {
+			_, _ = w.Write([]byte(chunk + "\n\n"))
+			fl.Flush()
+		}
+	}))
+	defer upstream.Close()
+
+	p := newTestBudgetProxy(t, upstream.URL, 100)
+
+	send := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
+		req.Header.Set("Accept", "text/event-stream")
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := send()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `data: {"delta":"Hello"}`) || !strings.Contains(body, `data: {"delta":" world"}`) {
+		t.Fatalf("stream deltas missing from body:\n%s", body)
+	}
+	if !strings.Contains(body, `"budget_remaining":60`) || !strings.Contains(body, `"budget_limit":100`) {
+		t.Fatalf("terminal budget event missing/wrong in body:\n%s", body)
+	}
+
+	if body := send().Body.String(); !strings.Contains(body, `"budget_remaining":20`) {
+		t.Fatalf("second request should see budget drawn down to 20:\n%s", body)
 	}
 }
 
