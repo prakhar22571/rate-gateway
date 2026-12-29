@@ -11,7 +11,7 @@ import (
 	"math/rand"
 	"net/http"
 	"os"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -424,24 +424,15 @@ func freeModels(ctx context.Context) ([]modelInfo, error) {
 	}
 
 	var parsed struct {
-		Data []struct {
-			ID            string `json:"id"`
-			Name          string `json:"name"`
-			ContextLength int    `json:"context_length"`
-		} `json:"data"`
+		Data []modelInfo `json:"data"`
 	}
 	if err := json.NewDecoder(res.Body).Decode(&parsed); err != nil {
 		return nil, err
 	}
 
 	// OpenRouter tags its zero-cost model variants with a ":free" id suffix.
-	free := make([]modelInfo, 0)
-	for _, m := range parsed.Data {
-		if strings.HasSuffix(m.ID, ":free") {
-			free = append(free, modelInfo{ID: m.ID, Name: m.Name, ContextLength: m.ContextLength})
-		}
-	}
-	sort.Slice(free, func(i, j int) bool { return free[i].ID < free[j].ID })
+	free := slices.DeleteFunc(parsed.Data, func(m modelInfo) bool { return !strings.HasSuffix(m.ID, ":free") })
+	slices.SortFunc(free, func(a, b modelInfo) int { return strings.Compare(a.ID, b.ID) })
 
 	modelsCache = free
 	modelsExpiry = time.Now().Add(time.Hour)

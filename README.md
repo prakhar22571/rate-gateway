@@ -44,7 +44,7 @@ Package layout:
 |--------------------------|--------------|
 | `cmd/gateway`            | Entrypoint: wires config, limiter, proxy, and the gRPC server together, starts both servers. |
 | `cmd/llmmock`            | LLM chat-completion backend for the [LLM proxy demo](#llm-proxy-demo): calls OpenRouter when `OPENROUTER_API_KEY` is set, otherwise serves canned mock replies. |
-| `internal/limiter`       | `Limiter` interface plus three implementations: in-memory token bucket, Redis token bucket, Redis sliding window log. |
+| `internal/limiter`       | Redis limiter with token bucket and sliding window log scripts, plus an in-memory token bucket used by tests. |
 | `internal/budget`        | Redis-backed per-key token budget tracker, used by the LLM proxy demo. |
 | `internal/proxy`         | HTTP reverse proxy, per-upstream circuit breaker, request logging/metrics/tracing. |
 | `internal/grpcserver`    | gRPC `RateLimiter.Check` service on top of the same `Limiter`. |

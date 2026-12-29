@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"rate-gateway/internal/config"
 )
 
 func TestTokenBucket_Allow(t *testing.T) {
@@ -35,7 +37,7 @@ func TestTokenBucket_Allow(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tb := NewTokenBucket()
 			for i := 0; i < tt.requests; i++ {
-				got, err := tb.Allow(ctx, "key", tt.limit)
+				got, err := tb.Allow(ctx, config.AlgorithmTokenBucket, "key", tt.limit)
 				if err != nil {
 					t.Fatalf("Allow() error = %v", err)
 				}
@@ -53,17 +55,17 @@ func TestTokenBucket_Refill(t *testing.T) {
 	limit := Limit{Requests: 2, Window: 100 * time.Millisecond}
 
 	for i := 0; i < 2; i++ {
-		if ok, _ := tb.Allow(ctx, "key", limit); !ok {
+		if ok, _ := tb.Allow(ctx, config.AlgorithmTokenBucket, "key", limit); !ok {
 			t.Fatalf("Allow() call %d = false, want true", i)
 		}
 	}
-	if ok, _ := tb.Allow(ctx, "key", limit); ok {
+	if ok, _ := tb.Allow(ctx, config.AlgorithmTokenBucket, "key", limit); ok {
 		t.Fatal("Allow() after exhausting bucket = true, want false")
 	}
 
 	time.Sleep(100 * time.Millisecond)
 
-	if ok, _ := tb.Allow(ctx, "key", limit); !ok {
+	if ok, _ := tb.Allow(ctx, config.AlgorithmTokenBucket, "key", limit); !ok {
 		t.Fatal("Allow() after refill = false, want true")
 	}
 }
@@ -79,7 +81,7 @@ func TestTokenBucket_ConcurrentAccess(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if ok, err := tb.Allow(ctx, "key", limit); err != nil {
+			if ok, err := tb.Allow(ctx, config.AlgorithmTokenBucket, "key", limit); err != nil {
 				t.Errorf("Allow() error = %v", err)
 			} else if ok {
 				atomic.AddInt64(&allowed, 1)

@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -89,6 +90,25 @@ func (c *Config) validate() error {
 		}
 	}
 	return nil
+}
+
+// Match lives here so the HTTP and gRPC paths agree on the limiter key and
+// keep counting against the same state.
+func (c *Config) Match(path, apiKey string) (route *Route, key string, limit Limit) {
+	for i := range c.Routes {
+		r := &c.Routes[i]
+		if !strings.HasPrefix(path, r.Path) {
+			continue
+		}
+		if apiKey == "" {
+			return r, r.Path, r.Limit
+		}
+		if l, ok := r.APIKeyLimits[apiKey]; ok {
+			return r, r.Path + ":" + apiKey, l
+		}
+		return r, r.Path + ":" + apiKey, r.Limit
+	}
+	return nil, "", Limit{}
 }
 
 func (l Limit) validate() error {

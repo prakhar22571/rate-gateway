@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"rate-gateway/internal/config"
 )
 
 type TokenBucket struct {
@@ -20,7 +22,7 @@ func NewTokenBucket() *TokenBucket {
 	return &TokenBucket{buckets: make(map[string]*bucket)}
 }
 
-func (tb *TokenBucket) Allow(ctx context.Context, key string, limit Limit) (bool, error) {
+func (tb *TokenBucket) Allow(_ context.Context, _ config.Algorithm, key string, limit Limit) (bool, error) {
 	tb.mu.Lock()
 	defer tb.mu.Unlock()
 
@@ -43,11 +45,4 @@ func (tb *TokenBucket) Allow(ctx context.Context, key string, limit Limit) (bool
 	}
 	b.tokens--
 	return true, nil
-}
-
-func (tb *TokenBucket) Reset(ctx context.Context, key string) error {
-	tb.mu.Lock()
-	defer tb.mu.Unlock()
-	delete(tb.buckets, key)
-	return nil
 }

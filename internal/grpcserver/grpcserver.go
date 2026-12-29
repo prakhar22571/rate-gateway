@@ -2,7 +2,6 @@ package grpcserver
 
 import (
 	"context"
-	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -27,29 +26,12 @@ func New(routes *config.Watcher, lim limiter.Limiter) *Server {
 }
 
 func (s *Server) Check(ctx context.Context, req *api.CheckRequest) (*api.CheckResponse, error) {
-	cfg := s.routes.Current()
-
-	var route *config.Route
-	for i := range cfg.Routes {
-		if strings.HasPrefix(req.Route, cfg.Routes[i].Path) {
-			route = &cfg.Routes[i]
-			break
-		}
-	}
+	route, key, limit := s.routes.Current().Match(req.Route, req.Key)
 	if route == nil {
 		return nil, status.Errorf(codes.NotFound, "no route configured for %q", req.Route)
 	}
 
-	limit := limiter.Limit{Requests: route.Limit.Requests, Window: route.Limit.Window}
-	key := route.Path
-	if req.Key != "" {
-		key = route.Path + ":" + req.Key
-		if l, ok := route.APIKeyLimits[req.Key]; ok {
-			limit = limiter.Limit{Requests: l.Requests, Window: l.Window}
-		}
-	}
-
-	allowed, err := s.limiter.Allow(ctx, key, limit)
+	allowed, err := s.limiter.Allow(ctx, route.Algorithm, key, limit)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "checking rate limit: %v", err)
 	}

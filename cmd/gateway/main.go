@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
 
@@ -48,10 +49,7 @@ func main() {
 
 	redisClient := redis.NewClient(&redis.Options{Addr: *redisAddr})
 
-	lim, err := limiter.New(context.Background(), redisClient, config.AlgorithmTokenBucket)
-	if err != nil {
-		log.Fatalf("initializing limiter: %v", err)
-	}
+	lim := limiter.NewRedis(redisClient)
 
 	grpcLis, err := net.Listen("tcp", *grpcAddr)
 	if err != nil {
@@ -67,7 +65,7 @@ func main() {
 	}()
 
 	mux := http.NewServeMux()
-	mux.Handle("/metrics", telemetry.MetricsHandler())
+	mux.Handle("/metrics", promhttp.Handler())
 	mux.Handle("/", withCORS(proxy.New(watcher, lim, redisClient, 5, 30*time.Second)))
 
 	log.Printf("HTTP proxy listening on %s", *httpAddr)

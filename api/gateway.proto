@@ -1,5 +1,0 @@
-syntax = "proto3";
-
-package gateway;
-
-option go_package = "rate-gateway/api";

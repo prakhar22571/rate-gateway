@@ -1,11 +1,8 @@
 package telemetry
 
 import (
-	"net/http"
-
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 var (
@@ -31,7 +28,3 @@ var (
 		Help: "Circuit breaker state per upstream (0=closed, 1=half-open, 2=open).",
 	}, []string{"upstream"})
 )
-
-func MetricsHandler() http.Handler {
-	return promhttp.Handler()
-}

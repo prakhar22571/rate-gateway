@@ -2,13 +2,14 @@ package budget
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/testcontainers/testcontainers-go"
 	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
+
+	"rate-gateway/internal/config"
 )
 
 func newTestRedisClient(t *testing.T) *redis.Client {
@@ -40,12 +41,10 @@ func newTestRedisClient(t *testing.T) *redis.Client {
 
 func TestBudget_SpendWithinBudget(t *testing.T) {
 	ctx := context.Background()
-	b, err := New(ctx, newTestRedisClient(t), 100, time.Hour)
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
+	client := newTestRedisClient(t)
+	budget := config.TokenBudget{Tokens: 100, Window: time.Hour}
 
-	remaining, err := b.Spend(ctx, "key", 30)
+	remaining, err := Spend(ctx, client, "key", budget, 30)
 	if err != nil {
 		t.Fatalf("Spend() error = %v", err)
 	}
@@ -53,7 +52,7 @@ func TestBudget_SpendWithinBudget(t *testing.T) {
 		t.Fatalf("Spend() remaining = %d, want 70", remaining)
 	}
 
-	remaining, err = b.Spend(ctx, "key", 20)
+	remaining, err = Spend(ctx, client, "key", budget, 20)
 	if err != nil {
 		t.Fatalf("Spend() error = %v", err)
 	}
@@ -61,7 +60,7 @@ func TestBudget_SpendWithinBudget(t *testing.T) {
 		t.Fatalf("Spend() remaining = %d, want 50", remaining)
 	}
 
-	got, err := b.Remaining(ctx, "key")
+	got, err := Remaining(ctx, client, "key", budget)
 	if err != nil {
 		t.Fatalf("Remaining() error = %v", err)
 	}
@@ -72,24 +71,22 @@ func TestBudget_SpendWithinBudget(t *testing.T) {
 
 func TestBudget_SpendExceedingBudget(t *testing.T) {
 	ctx := context.Background()
-	b, err := New(ctx, newTestRedisClient(t), 100, time.Hour)
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
+	client := newTestRedisClient(t)
+	budget := config.TokenBudget{Tokens: 100, Window: time.Hour}
 
-	if _, err := b.Spend(ctx, "key", 80); err != nil {
+	if _, err := Spend(ctx, client, "key", budget, 80); err != nil {
 		t.Fatalf("Spend() error = %v", err)
 	}
 
-	remaining, err := b.Spend(ctx, "key", 30)
-	if !errors.Is(err, ErrExceeded) {
-		t.Fatalf("Spend() error = %v, want ErrExceeded", err)
+	remaining, err := Spend(ctx, client, "key", budget, 30)
+	if err != nil {
+		t.Fatalf("Spend() error = %v", err)
 	}
 	if remaining != 0 {
 		t.Fatalf("Spend() remaining = %d, want 0 (over-spend drains the balance)", remaining)
 	}
 
-	got, err := b.Remaining(ctx, "key")
+	got, err := Remaining(ctx, client, "key", budget)
 	if err != nil {
 		t.Fatalf("Remaining() error = %v", err)
 	}
@@ -100,21 +97,19 @@ func TestBudget_SpendExceedingBudget(t *testing.T) {
 
 func TestBudget_WindowRolloverResetsBudget(t *testing.T) {
 	ctx := context.Background()
-	b, err := New(ctx, newTestRedisClient(t), 100, 100*time.Millisecond)
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
+	client := newTestRedisClient(t)
+	budget := config.TokenBudget{Tokens: 100, Window: 100 * time.Millisecond}
 
-	if _, err := b.Spend(ctx, "key", 100); err != nil {
+	if _, err := Spend(ctx, client, "key", budget, 100); err != nil {
 		t.Fatalf("Spend() error = %v", err)
 	}
-	if _, err := b.Spend(ctx, "key", 1); !errors.Is(err, ErrExceeded) {
-		t.Fatalf("Spend() error = %v, want ErrExceeded once exhausted", err)
+	if remaining, err := Remaining(ctx, client, "key", budget); err != nil || remaining != 0 {
+		t.Fatalf("Remaining() = %d, %v, want 0 once exhausted", remaining, err)
 	}
 
 	time.Sleep(200 * time.Millisecond)
 
-	remaining, err := b.Spend(ctx, "key", 10)
+	remaining, err := Spend(ctx, client, "key", budget, 10)
 	if err != nil {
 		t.Fatalf("Spend() after rollover error = %v", err)
 	}

@@ -10,6 +10,8 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/testcontainers/testcontainers-go"
 	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
+
+	"rate-gateway/internal/config"
 )
 
 func newTestRedisContainer(t *testing.T) string {
@@ -70,12 +72,9 @@ func TestRedisTokenBucket_Allow(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rtb, err := NewRedisTokenBucket(ctx, newTestRedisClient(t, uri))
-			if err != nil {
-				t.Fatalf("NewRedisTokenBucket() error = %v", err)
-			}
+			rtb := NewRedis(newTestRedisClient(t, uri))
 			for i := 0; i < tt.requests; i++ {
-				got, err := rtb.Allow(ctx, tt.name, tt.limit)
+				got, err := rtb.Allow(ctx, config.AlgorithmTokenBucket, tt.name, tt.limit)
 				if err != nil {
 					t.Fatalf("Allow() error = %v", err)
 				}
@@ -90,24 +89,21 @@ func TestRedisTokenBucket_Allow(t *testing.T) {
 func TestRedisTokenBucket_Refill(t *testing.T) {
 	ctx := context.Background()
 	uri := newTestRedisContainer(t)
-	rtb, err := NewRedisTokenBucket(ctx, newTestRedisClient(t, uri))
-	if err != nil {
-		t.Fatalf("NewRedisTokenBucket() error = %v", err)
-	}
+	rtb := NewRedis(newTestRedisClient(t, uri))
 	limit := Limit{Requests: 2, Window: 100 * time.Millisecond}
 
 	for i := 0; i < 2; i++ {
-		if ok, _ := rtb.Allow(ctx, "key", limit); !ok {
+		if ok, _ := rtb.Allow(ctx, config.AlgorithmTokenBucket, "key", limit); !ok {
 			t.Fatalf("Allow() call %d = false, want true", i)
 		}
 	}
-	if ok, _ := rtb.Allow(ctx, "key", limit); ok {
+	if ok, _ := rtb.Allow(ctx, config.AlgorithmTokenBucket, "key", limit); ok {
 		t.Fatal("Allow() after exhausting bucket = true, want false")
 	}
 
 	time.Sleep(200 * time.Millisecond)
 
-	if ok, _ := rtb.Allow(ctx, "key", limit); !ok {
+	if ok, _ := rtb.Allow(ctx, config.AlgorithmTokenBucket, "key", limit); !ok {
 		t.Fatal("Allow() after refill = false, want true")
 	}
 }
@@ -118,29 +114,26 @@ func TestRedisTokenBucket_Refill(t *testing.T) {
 func TestRedisTokenBucket_IgnoresGatewayClockSkew(t *testing.T) {
 	ctx := context.Background()
 	client := newTestRedisClient(t, newTestRedisContainer(t))
-	rtb, err := NewRedisTokenBucket(ctx, client)
-	if err != nil {
-		t.Fatalf("NewRedisTokenBucket() error = %v", err)
-	}
 
-	const capacity, rate = 10, 1.0
+	limit := Limit{Requests: 10, Window: 10 * time.Second}
 	start := time.Now()
 	allowed := 0
 	for i := 0; i < 200; i++ {
 		gatewayNow := time.Now().Add(time.Duration(i%2) * time.Second)
-		got, err := client.EvalSha(ctx, rtb.sha, []string{"key"}, capacity, rate, float64(gatewayNow.UnixNano())/1e9).Int()
+		got, err := tokenBucketScript.Run(ctx, client, []string{"key"},
+			limit.Requests, limit.Window.Microseconds(), float64(gatewayNow.UnixNano())/1e9).Int()
 		if err != nil {
-			t.Fatalf("EvalSha() error = %v", err)
+			t.Fatalf("Run() error = %v", err)
 		}
 		allowed += got
 	}
 
-	if limit := capacity + int(time.Since(start).Seconds()*rate) + 1; allowed > limit {
-		t.Errorf("allowed = %d, want at most %d", allowed, limit)
+	if most := limit.Requests + int(time.Since(start).Seconds()) + 1; allowed > most {
+		t.Errorf("allowed = %d, want at most %d", allowed, most)
 	}
 }
 
-// Each goroutine gets its own RedisTokenBucket backed by its own client,
+// Each goroutine gets its own limiter backed by its own client,
 // standing in for separate gateway processes sharing one Redis instance.
 func TestRedisTokenBucket_ConcurrentAccess(t *testing.T) {
 	ctx := context.Background()
@@ -148,13 +141,9 @@ func TestRedisTokenBucket_ConcurrentAccess(t *testing.T) {
 	limit := Limit{Requests: 50, Window: time.Hour}
 
 	const instances = 5
-	buckets := make([]*RedisTokenBucket, instances)
+	buckets := make([]*Redis, instances)
 	for i := range buckets {
-		rtb, err := NewRedisTokenBucket(ctx, newTestRedisClient(t, uri))
-		if err != nil {
-			t.Fatalf("NewRedisTokenBucket() error = %v", err)
-		}
-		buckets[i] = rtb
+		buckets[i] = NewRedis(newTestRedisClient(t, uri))
 	}
 
 	var allowed int64
@@ -163,7 +152,7 @@ func TestRedisTokenBucket_ConcurrentAccess(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			ok, err := buckets[i%instances].Allow(ctx, "shared-key", limit)
+			ok, err := buckets[i%instances].Allow(ctx, config.AlgorithmTokenBucket, "shared-key", limit)
 			if err != nil {
 				t.Errorf("Allow() error = %v", err)
 				return
@@ -177,5 +166,23 @@ func TestRedisTokenBucket_ConcurrentAccess(t *testing.T) {
 
 	if allowed != int64(limit.Requests) {
 		t.Errorf("allowed = %d, want %d", allowed, limit.Requests)
+	}
+}
+
+func TestRedis_SurvivesScriptFlush(t *testing.T) {
+	ctx := context.Background()
+	client := newTestRedisClient(t, newTestRedisContainer(t))
+	lim := NewRedis(client)
+	limit := Limit{Requests: 10, Window: time.Hour}
+
+	for _, algorithm := range []config.Algorithm{config.AlgorithmTokenBucket, config.AlgorithmSlidingWindow} {
+		for i := 0; i < 2; i++ {
+			if ok, err := lim.Allow(ctx, algorithm, "key", limit); err != nil || !ok {
+				t.Fatalf("%s: Allow() = %v, %v, want true, nil", algorithm, ok, err)
+			}
+			if err := client.ScriptFlush(ctx).Err(); err != nil {
+				t.Fatalf("flushing scripts: %v", err)
+			}
+		}
 	}
 }

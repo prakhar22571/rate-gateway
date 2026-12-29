@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,7 +45,6 @@ type Proxy struct {
 
 	mu        sync.Mutex
 	upstreams map[string]*upstream
-	budgets   map[string]*budget.Budget
 }
 
 func New(routes *config.Watcher, lim limiter.Limiter, redisClient *redis.Client, failureThreshold uint32, cooldown time.Duration) *Proxy {
@@ -57,7 +55,6 @@ func New(routes *config.Watcher, lim limiter.Limiter, redisClient *redis.Client,
 		failureThreshold: failureThreshold,
 		cooldown:         cooldown,
 		upstreams:        make(map[string]*upstream),
-		budgets:          make(map[string]*budget.Budget),
 	}
 }
 
@@ -82,34 +79,20 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Dur("latency", time.Since(start)).Msg("request handled")
 	}()
 
-	cfg := p.routes.Current()
-
-	var route *config.Route
-	for i := range cfg.Routes {
-		if strings.HasPrefix(r.URL.Path, cfg.Routes[i].Path) {
-			route = &cfg.Routes[i]
-			break
-		}
-	}
+	apiKey := r.Header.Get("X-API-Key")
+	route, key, limit := p.routes.Current().Match(r.URL.Path, apiKey)
 	if route == nil {
 		outcome, reqErr = "error", fmt.Errorf("no route configured for %s", r.URL.Path)
 		http.NotFound(w, r)
 		return
 	}
 	routePath = route.Path
-
-	limit := limiter.Limit{Requests: route.Limit.Requests, Window: route.Limit.Window}
-	key := route.Path
-	if apiKey := r.Header.Get("X-API-Key"); apiKey != "" {
+	if apiKey != "" {
 		clientKey = apiKey
-		key = route.Path + ":" + apiKey
-		if l, ok := route.APIKeyLimits[apiKey]; ok {
-			limit = limiter.Limit{Requests: l.Requests, Window: l.Window}
-		}
 	}
 
 	limiterCtx, limiterSpan := tracer.Start(ctx, "limiter.check")
-	allowed, err := p.limiter.Allow(limiterCtx, key, limit)
+	allowed, err := p.limiter.Allow(limiterCtx, route.Algorithm, key, limit)
 	limiterSpan.End()
 	if err != nil {
 		outcome, reqErr = "error", err
@@ -125,16 +108,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	telemetry.RequestsAllowedTotal.WithLabelValues(routePath, clientKey).Inc()
 
-	var bud *budget.Budget
 	if route.TokenBudget != nil {
-		bud, err = p.budgetFor(ctx, route)
-		if err != nil {
-			outcome, reqErr = "error", err
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-
-		remaining, err := bud.Remaining(ctx, "budget:"+key)
+		remaining, err := budget.Remaining(ctx, p.redisClient, "budget:"+key, *route.TokenBudget)
 		if err != nil {
 			outcome, reqErr = "error", err
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -162,7 +137,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	upstreamCtx, upstreamSpan := tracer.Start(ctx, "upstream.call", trace.WithAttributes(attribute.String("upstream", route.Upstream)))
 	upstreamStart := time.Now()
 	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-	if bud != nil {
+	if route.TokenBudget != nil {
 		rec.body = &bytes.Buffer{}
 	}
 	_, err = u.breaker.Execute(func() (interface{}, error) {
@@ -196,14 +171,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	outcome = "allowed"
 
-	if bud != nil {
+	if route.TokenBudget != nil {
 		used, ok := tokensUsed(rec.body.Bytes())
 		if !ok {
 			outcome, reqErr = "error", fmt.Errorf("no tokens_used in upstream response")
 		}
-		remaining, spendErr := bud.Spend(ctx, "budget:"+key, used)
-		if spendErr != nil && !errors.Is(spendErr, budget.ErrExceeded) {
-			outcome, reqErr = "error", spendErr
+		remaining, err := budget.Spend(ctx, p.redisClient, "budget:"+key, *route.TokenBudget, used)
+		if err != nil {
+			outcome, reqErr = "error", err
 		}
 
 		if rec.streaming {
@@ -254,22 +229,6 @@ func (p *Proxy) upstreamFor(target string) (*upstream, error) {
 	telemetry.CircuitBreakerState.WithLabelValues(target).Set(float64(gobreaker.StateClosed))
 	p.upstreams[target] = u
 	return u, nil
-}
-
-func (p *Proxy) budgetFor(ctx context.Context, route *config.Route) (*budget.Budget, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if b, ok := p.budgets[route.Path]; ok {
-		return b, nil
-	}
-
-	b, err := budget.New(ctx, p.redisClient, route.TokenBudget.Tokens, route.TokenBudget.Window)
-	if err != nil {
-		return nil, fmt.Errorf("initializing token budget for %q: %w", route.Path, err)
-	}
-	p.budgets[route.Path] = b
-	return b, nil
 }
 
 type budgetExhaustedResponse struct {

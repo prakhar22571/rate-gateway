@@ -222,3 +222,22 @@ func TestWatcher_InvalidReloadKeepsLastGoodConfig(t *testing.T) {
 		t.Fatalf("Current().Routes[0].Limit.Requests = %d after invalid reload, want unchanged 10", got)
 	}
 }
+
+func TestConfig_Match(t *testing.T) {
+	base, vip := Limit{Requests: 1, Window: time.Second}, Limit{Requests: 9, Window: time.Second}
+	cfg := &Config{Routes: []Route{{Path: "/a", Limit: base, APIKeyLimits: map[string]Limit{"vip": vip}}}}
+
+	for _, tt := range []struct {
+		path, apiKey, key string
+		limit             Limit
+	}{
+		{"/a/x", "", "/a", base},
+		{"/a", "other", "/a:other", base},
+		{"/a", "vip", "/a:vip", vip},
+		{"/b", "vip", "", Limit{}},
+	} {
+		if _, key, limit := cfg.Match(tt.path, tt.apiKey); key != tt.key || limit != tt.limit {
+			t.Errorf("Match(%q, %q) = %q, %v, want %q, %v", tt.path, tt.apiKey, key, limit, tt.key, tt.limit)
+		}
+	}
+}
