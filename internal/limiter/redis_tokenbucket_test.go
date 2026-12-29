@@ -112,6 +112,34 @@ func TestRedisTokenBucket_Refill(t *testing.T) {
 	}
 }
 
+// The script used to take the gateway's clock as ARGV[3], so two gateways one
+// second apart minted a second's worth of tokens every time they alternated.
+// Allow has no way to fake its clock, so this passes the skewed times directly.
+func TestRedisTokenBucket_IgnoresGatewayClockSkew(t *testing.T) {
+	ctx := context.Background()
+	client := newTestRedisClient(t, newTestRedisContainer(t))
+	rtb, err := NewRedisTokenBucket(ctx, client)
+	if err != nil {
+		t.Fatalf("NewRedisTokenBucket() error = %v", err)
+	}
+
+	const capacity, rate = 10, 1.0
+	start := time.Now()
+	allowed := 0
+	for i := 0; i < 200; i++ {
+		gatewayNow := time.Now().Add(time.Duration(i%2) * time.Second)
+		got, err := client.EvalSha(ctx, rtb.sha, []string{"key"}, capacity, rate, float64(gatewayNow.UnixNano())/1e9).Int()
+		if err != nil {
+			t.Fatalf("EvalSha() error = %v", err)
+		}
+		allowed += got
+	}
+
+	if limit := capacity + int(time.Since(start).Seconds()*rate) + 1; allowed > limit {
+		t.Errorf("allowed = %d, want at most %d", allowed, limit)
+	}
+}
+
 // Each goroutine gets its own RedisTokenBucket backed by its own client,
 // standing in for separate gateway processes sharing one Redis instance.
 func TestRedisTokenBucket_ConcurrentAccess(t *testing.T) {

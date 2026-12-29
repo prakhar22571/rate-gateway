@@ -3,21 +3,23 @@ package limiter
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog/log"
 )
 
-// KEYS[1] key, ARGV[1] capacity, ARGV[2] refill rate (tokens/sec), ARGV[3] now (unix seconds).
+// KEYS[1] key, ARGV[1] capacity, ARGV[2] refill rate (tokens/sec).
 // Reads state, computes refill, checks and decrements in one round trip so
-// concurrent gateway instances can't race between check and update.
+// concurrent gateway instances can't race between check and update. The time
+// comes from Redis because skew between gateway clocks would count as elapsed
+// time and refill the bucket whenever a fast gateway follows a slow one.
 const tokenBucketScript = `
 local tokens = tonumber(redis.call("HGET", KEYS[1], "tokens"))
 local ts = tonumber(redis.call("HGET", KEYS[1], "ts"))
 local capacity = tonumber(ARGV[1])
 local rate = tonumber(ARGV[2])
-local now = tonumber(ARGV[3])
+local time = redis.call("TIME")
+local now = tonumber(time[1]) + tonumber(time[2]) / 1000000
 
 if tokens == nil then
 	tokens = capacity
@@ -53,9 +55,8 @@ func NewRedisTokenBucket(ctx context.Context, client *redis.Client) (*RedisToken
 
 func (r *RedisTokenBucket) Allow(ctx context.Context, key string, limit Limit) (bool, error) {
 	rate := float64(limit.Requests) / limit.Window.Seconds()
-	now := float64(time.Now().UnixNano()) / 1e9
 
-	res, err := r.client.EvalSha(ctx, r.sha, []string{key}, limit.Requests, rate, now).Result()
+	res, err := r.client.EvalSha(ctx, r.sha, []string{key}, limit.Requests, rate).Result()
 	if err != nil {
 		log.Error().Err(err).Str("key", key).Msg("redis token bucket: evaluating script")
 		return false, fmt.Errorf("evaluating token bucket script: %w", err)
